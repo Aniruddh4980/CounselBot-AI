@@ -3,7 +3,6 @@
 Internal legal AI assistant built for **Veridian Legal Hub**, enforcing role-based access control (RBAC) and matter-level ethical walls at both the Qdrant vector retrieval layer and the SQLite query layer.
 
 ---
-⚡ **Live Demo**: 
 
 ![Homepage](screenshots/app_home.jpg)
 ## 1. Architecture & Query Flow
