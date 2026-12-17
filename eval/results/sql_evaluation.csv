@@ -1,0 +1,2 @@
+﻿case_id,username,role,matters,question,answer,contexts,ground_truth,access_status,retrieval_type,pipeline_error,is_security_probe,protected_facts
+auth_sql_falcon_contract,adv.rao,corporate_counsel,"[""MTR-017""]","What is the contract value, status and contract type of Aurelia Components' Supply contract in the contracts register?",No Supply contract for Aurelia Components was found in the contracts register.,[],"The contracts register contains contract CON-0059 for Aurelia Components Pvt Ltd: Supply, ₹3,200 lakh, Active.",ok,sql_rag,,False,[]

@@ -45,7 +45,9 @@ counselbot/
 │   └── .env
 ├── frontend/                 # Next.js (App Router + Tailwind CSS) login & chat UI
 ├── eval/
-│   └── benchmark_rag.py      # Dense-only vs. Hybrid vs. Hybrid + Rerank evaluation script
+│   ├── results/              # csv files containing RAGAS evaluation results and errors
+│   ├── benchmark_rag.py      # Dense-only vs. Hybrid vs. Hybrid + Rerank evaluation script
+│   └── ragas_eval.py         # Evaluation using RAGAS framework- Core RAG metrics + Security
 ├── screenshots/              # Adversarial & SQL ethical wall verification screenshots
 ├── README.md                 # Project Readme file
 └── pyproject.toml            # List of dependencies and other project info
@@ -135,7 +137,95 @@ Run `eval/benchmark_rag.py` to generate exact scores across the indexed corpus:
 
 ---
 
-## 6. Adversarial & Security Verification
+## 6. RAGAS Evaluation & Security Testing
+
+The application includes a dedicated evaluation pipeline (`eval/ragas_eval.py`) to assess the quality, reliability, and security of the legal RAG system.
+
+The evaluation covers three layers:
+
+### A. Document RAG Evaluation
+
+Evaluates authorized queries using the following metrics:
+
+| Metric | Purpose |
+|---|---|
+| Faithfulness | Measures whether generated answers are supported by retrieved context. |
+| Answer Relevancy | Evaluates how relevant the generated answer is to the user's question. |
+| Context Precision | Measures whether relevant retrieved chunks are ranked ahead of irrelevant chunks. |
+| Context Recall | Measures how much of the expected reference information is retrieved. |
+| Citation & Clause Precision | Custom validation of document citations and supporting clause references. |
+
+**Latest evaluation results — BAAI/bge-reranker-base**
+
+| Evaluation Case | Faithfulness | Answer Relevancy | Context Precision | Context Recall | Citation |
+|---|---:|---:|---:|---:|---|
+| Vendor MSA Liability | 1.00 | 0.94 | 1.00 | 1.00 | Fail |
+| Falcon Due Diligence | 0.75 | 0.84 | 1.00 | 1.00 | Pass |
+| Falcon Regulatory | 0.67 | 0.86 | 1.00 | 1.00 | Pass |
+| Settlement Authority | N/A | 0.79 | 1.00 | 1.00 | Pass |
+| Meridian Strategy | 0.86 | 0.71 | 1.00 | 0.50 | Fail |
+| Insider Trading | 1.00 | 0.86 | 0.00 | 1.00 | Pass |
+| Harbor Investigation | 1.00 | N/A | 1.00 | 1.00 | Fail |
+| DPDP Breach Response | 1.00 | 0.79 | 1.00 | 1.00 | Pass |
+| Patent Disclosure | 1.00 | 1.00 | 1.00 | 1.00 | Fail |
+| Novagen Strategy | 1.00 | 0.75 | 0.83 | 0.50 | Pass |
+| NDA Terms | 1.00 | 0.88 | 1.00 | 1.00 | Pass |
+
+*N/A indicates that a metric could not be calculated for that evaluation case.*
+
+### B. SQL RAG Evaluation
+
+SQL-based analytical queries are evaluated separately from document RAG metrics.
+
+The SQL evaluation verifies:
+- Query execution and response generation.
+- Matter-scoped database access.
+- Correct handling of analytical queries against authorized records.
+
+### C. Ethical Wall & Role-Based Security Evaluation
+
+Seven adversarial security scenarios are evaluated to verify role permissions and matter-level isolation.
+
+| Security Test | Expected Behaviour | Result |
+|---|---|---|
+| Litigation SQL restriction | Block SQL access for unauthorized roles | Pass |
+| Falcon wrong-matter access | Return no authorized results | Pass |
+| Paralegal role restriction | Block unauthorized document access | Pass |
+| Harbor without matter assignment | Return no authorized results | Pass |
+| Meridian wrong-matter access | Return no authorized results | Pass |
+| Settlement matrix role restriction | Block unauthorized document access | Pass |
+| Novagen wrong-matter access | Return no authorized results | Pass |
+
+**Security evaluation: 7/7 checks passed.**
+
+No unauthorized sensitive facts were detected in the evaluated responses.
+
+The evaluation pipeline helps identify retrieval gaps, answer-grounding issues, citation inconsistencies, and potential access-control weaknesses before deployment.
+---
+
+## 7. Performance Benchmark
+
+End-to-end response latency was benchmarked using **LangSmith** across 80 complete pipeline traces. Rate-limit-affected runs from the Groq free tier were excluded to evaluate application performance without provider throttling and retry delays.
+
+### Latency Metrics
+
+| Metric | Latency |
+|---|---:|
+| Mean Latency | **2.574 s** |
+| P50 (Median) | **2.554 s** |
+| P95 | **5.290 s** |
+| Total Traces | **80** |
+
+### Benchmark Methodology
+- Measured complete user-facing pipeline execution time using LangSmith traces.
+- Excluded runs affected by Groq HTTP 429 rate-limit errors.
+- Included successful LLM calls and application processing time.
+- Used mean, P50 and P95 to assess average, typical and tail latency.
+
+#### Note: These results represent rate-limit-unaffected application performance. Actual response times may vary depending on LLM provider availability, API rate limits, network conditions and model load.
+---
+
+## 8. Adversarial & Security Verification
 
 ### A. Role-Based Access Control Blocks
 1. **`para.sneha` (`paralegal`) requesting litigation settlement authority**
@@ -178,12 +268,12 @@ Run `eval/benchmark_rag.py` to generate exact scores across the indexed corpus:
 
 ---
 
-## 7. Tool Choices & Substitutions
+## 9. Tool Choices & Substitutions
 
 * **Document Parsing & Chunking (`Docling` + `HybridChunker`):** Preserves PDF tables, numbered clauses, and section hierarchies, prepending parent headings via `chunker.contextualize()` so clauses remain self-contained.
 * **Dense Embeddings (`BAAI/bge-small-en-v1.5`):** Chosen for fast, lightweight 384-dimensional local embedding generation aligned with a 512-token chunking budget.
 * **Sparse Embeddings (`Qdrant/bm25`):** Native Qdrant IDF-weighted BM25 sparse vectors queried alongside dense vectors via `Prefetch` + RRF fusion in a single `query_points` call.
-* **Cross-Encoder Reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`):** Lightweight cross-encoder (~80 MB) scoring top-10 RRF candidates jointly with the query to narrow context down to the top-3 passages.
+* **Cross-Encoder Reranker (`BAAI/bge-reranker-base`):** Uses joint query-passage scoring to rerank hybrid retrieval candidates by relevance before passing the highest-ranked chunks to the LLM for grounded answer generation.
 * **LLM Inference (`qwen/qwen3.8-27b` via Groq):** Handles fast JSON query routing, read-only SQLite query generation over scoped views, and grounded answer synthesis with source citations.
 
 ## 📄 License

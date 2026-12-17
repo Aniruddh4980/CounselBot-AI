@@ -1,13 +1,17 @@
 import torch
+from dotenv import load_dotenv
+load_dotenv()
 from qdrant_client import QdrantClient, models
 from sentence_transformers import CrossEncoder
 from config import ROLE_COLLECTIONS
+from langsmith import traceable
+from langsmith.run_helpers import get_current_run_tree
 
 
 COLLECTION_NAME = "veridian_legal_chunks"
 DENSE_MODEL = "BAAI/bge-small-en-v1.5"
 SPARSE_MODEL = "Qdrant/bm25"
-RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+RERANKER_MODEL = "BAAI/bge-reranker-base"
 
 qdrant = QdrantClient(url="http://localhost:6333")
 reranker = CrossEncoder(RERANKER_MODEL, activation_fn=torch.nn.Sigmoid())
@@ -39,6 +43,8 @@ def build_access_filter(role: str, matters: list[str]) -> models.Filter:
 
     return models.Filter(must=must_conditions)
 
+
+@traceable(name="qdrant_hybrid_and_rerank", run_type="retriever")
 def hybrid_search_and_rerank(
         query: str,
         role: str,
@@ -48,12 +54,9 @@ def hybrid_search_and_rerank(
         top_k: int = 3,
         min_score: float = 0.05,
 ) -> list[dict]:
-    """
-    1. Runs Dense + BM25 Sparse search in a single Qdrant query with per-branch RBAC + Matter filters.
-    2. Fuses results via Reciprocal Rank Fusion (RRF) (top-10).
-    3. Reranks with CrossEncoder and returns top-3 chunks abive min-score. 
-    """
+
     access_filter = build_access_filter(role, matters)
+    allowed_collections = ROLE_COLLECTIONS.get(role, [])
 
     response = qdrant.query_points(
         collection_name=COLLECTION_NAME,
@@ -65,10 +68,10 @@ def hybrid_search_and_rerank(
                 limit=prefetch_limit,
             ),
             models.Prefetch(
-                    query=models.Document(text=query, model=SPARSE_MODEL),
-                    using="sparse",
-                    filter=access_filter,
-                    limit=prefetch_limit,
+                query=models.Document(text=query, model=SPARSE_MODEL),
+                using="sparse",
+                filter=access_filter,
+                limit=prefetch_limit,
             )
         ],
         query=models.FusionQuery(fusion=models.Fusion.RRF),
@@ -77,27 +80,67 @@ def hybrid_search_and_rerank(
     )
 
     candidates = response.points
-    if not candidates:
-        return[]
-
-    # Cross-encoder joint scoring: (query, chunk_text)
-    pairs = [(query, pt.payload["text"]) for pt in candidates]
-    scores = reranker.predict(pairs)
-
-    # Attach scores, sort descending, and filter weak matches
     scored_chunks = []
-    for pt, score in zip(candidates, scores):
-        score_val = float(score)
-        if score_val >= min_score:
-            scored_chunks.append({
-                "source_document": pt.payload["source_document"],
-                "section_title": pt.payload["section_title"],
-                "collection": pt.payload["collection"],
-                "matter_id": pt.payload["matter_id"],
-                "chunk_type": pt.payload["chunk_type"],
-                "text": pt.payload["text"],
-                "rerank_score": round(score_val, 4),
-            })
+    candidate_details = []
 
-    scored_chunks.sort(key=lambda x: x["rerank_score"], reverse=True)
-    return scored_chunks[:top_k]
+    if candidates:
+        pairs = [(query, pt.payload["text"]) for pt in candidates]
+        scores = reranker.predict(pairs)
+
+        for pt, score in zip(candidates, scores):
+            score_val = float(score)
+            payload = pt.payload or {}
+
+            detail = {
+                "point_id": str(pt.id),
+                "rrf_score": float(pt.score) if pt.score is not None else None,
+                "cross_encoder_score": round(score_val, 4),
+                "passed_threshold": score_val >= min_score,
+                "source_document": payload.get("source_document"),
+                "section_title": payload.get("section_title"),
+                "collection": payload.get("collection"),
+                "matter_id": payload.get("matter_id"),
+                "access_roles": payload.get("access_roles"),
+            }
+            candidate_details.append(detail)
+
+            if score_val >= min_score:
+                scored_chunks.append({
+                    "source_document": payload["source_document"],
+                    "section_title": payload["section_title"],
+                    "collection": payload["collection"],
+                    "matter_id": payload["matter_id"],
+                    "chunk_type": payload["chunk_type"],
+                    "text": payload["text"],
+                    "rerank_score": round(score_val, 4),
+                })
+
+    scored_chunks.sort(
+        key=lambda x: x["rerank_score"],
+        reverse=True
+    )
+
+    final_chunks = scored_chunks[:top_k]
+
+    run_tree = get_current_run_tree()
+
+    if run_tree:
+        run_tree.metadata.update({
+            "role": role,
+            "matters": matters,
+            "allowed_collections": allowed_collections,
+            "prefetch_limit": prefetch_limit,
+            "fusion_limits": fusion_limits,
+            "top_k": top_k,
+            "min_score": min_score,
+            "raw_candidates_count": len(candidates),
+            "above_threshold_count": len(scored_chunks),
+            "returned_chunks_count": len(final_chunks),
+            "top_cross_encoder_score": max(
+                (d["cross_encoder_score"] for d in candidate_details),
+                default=None,
+            ),
+            "candidate_details": candidate_details,
+        })
+
+    return final_chunks

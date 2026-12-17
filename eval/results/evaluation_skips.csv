@@ -1,0 +1,5 @@
+﻿case_id,metric,reason
+auth_novagen_strategy,faithfulness,"Skipped: missing required field(s): response, retrieved_contexts"
+auth_novagen_strategy,answer_relevancy,Skipped: missing required field(s): response
+auth_novagen_strategy,context_precision,Skipped: missing required field(s): retrieved_contexts
+auth_novagen_strategy,context_recall,Skipped: missing required field(s): retrieved_contexts

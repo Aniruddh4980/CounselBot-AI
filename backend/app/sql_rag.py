@@ -4,6 +4,8 @@ import sqlite3
 from pathlib import Path
 from dotenv import load_dotenv
 from groq import Groq
+from langsmith import traceable
+from langsmith.run_helpers import get_current_run_tree
 
 load_dotenv()
 root_dir = Path(__file__).resolve().parents[2]
@@ -71,6 +73,7 @@ def _build_scoped_connection(allowed_matters: list[str], role: str) -> sqlite3.C
 
     return conn
 
+@traceable(name="validate_scoped_sql", run_type="tool")
 def _clean_and_validate_sql(raw_output:str, role:str) -> str:
     """Extracts SQL from LLM output and enforces strict read-only single-SELECT rules."""
     # Remove markdown fences if present
@@ -102,39 +105,70 @@ def _clean_and_validate_sql(raw_output:str, role:str) -> str:
 
     return sql
 
-def sql_rag_chain(
-        question: str,
-        allowed_matters: list[str],
-        role: str = "general_counsel",
-) -> str:
-    """
-    1. Translates natural-language question into SQL over matter-scoped views.
-    2. Extracts and validates a single read-only SELECT query.
-    3. Executes against scoped SQLite views and synthesizes a natural-language answer.
-    """
-    
-    schema_text = CONTRACTS_SCHEMA
-    if role == "general_counsel":
-        schema_text += "\n" + LITIGATION_SCHEMA
-
+@traceable(name="generate_sql_query", run_type="llm")
+def _generate_sql(question: str, schema_text: str) -> str:
     sql_prompt = f"""You are a SQLite expert for Veridian Legal Hub.
-    Write a single SQLite SELECT query to answer the user's question using ONLY the views below.
-    Do NOT reference raw tables. Do NOT include explanations or markdown—return ONLY the SQL query.
-    Note: Monetary values are in INR lakh (1 crore = 100 lakh). Today's date for relative date queries is DATE('now').
-    Give clean SQL query no preamble.
+Write a single SQLite SELECT query to answer the user's question using ONLY the views below.
+Do NOT reference raw tables. Do NOT include explanations or markdown—return ONLY the SQL query.
+Note: Monetary values are in INR lakh (1 crore = 100 lakh). Today's date for relative date queries is DATE('now').
 
-    Available Views:
-    {schema_text}
+Available Views:
+{schema_text}
 
-    Question: {question}
-    SQL:"""
+Question: {question}
+SQL:"""
 
     sql_resp = groq_client.chat.completions.create(
         model=LLM_MODEL,
         messages=[{"role": "user", "content": sql_prompt}],
         temperature=0.0,
     )
-    raw_sql = sql_resp.choices[0].message.content or ""
+    return sql_resp.choices[0].message.content or ""
+
+
+@traceable(name="synthesize_sql_answer", run_type="llm")
+def _synthesize_sql_answer(question: str, sql_query: str, rows: list, columns: list[str]) -> str:
+    formatted_rows = [dict(zip(columns, row)) for row in rows[:50]]
+    answer_prompt = f"""You are CounselBot, an internal legal assistant at Veridian Legal Hub.
+Answer the user's question clearly and concisely based strictly on the SQL query results below.
+Monetary values are in ₹ lakh (you may also note the equivalent in ₹ crore where helpful, where 100 lakh = 1 crore).
+Do not mention SQL views, internal table names, or hidden matters.
+
+Question: {question}
+SQL Executed: {sql_query}
+Query Results ({len(rows)} rows): {formatted_rows}
+
+Answer:"""
+
+    final_resp = groq_client.chat.completions.create(
+        model=LLM_MODEL,
+        messages=[{"role": "user", "content": answer_prompt}],
+        temperature=0.1,
+    )
+    return (final_resp.choices[0].message.content or "").strip()
+
+
+@traceable(name="sql_rag_chain", run_type="chain")
+def sql_rag_chain(
+    question: str,
+    allowed_matters: list[str],
+    role: str = "general_counsel",
+) -> str:
+    run_tree = get_current_run_tree()
+    if run_tree:
+        run_tree.metadata.update({
+            "role": role,
+            "allowed_matters": allowed_matters,
+        })
+
+    if role not in ("general_counsel", "corporate_counsel"):
+        raise PermissionError(f"SQL RAG is not permitted for role '{role}'.")
+
+    schema_text = CONTRACTS_SCHEMA
+    if role == "general_counsel":
+        schema_text += "\n" + LITIGATION_SCHEMA
+
+    raw_sql = _generate_sql(question, schema_text)
     sql_query = _clean_and_validate_sql(raw_sql, role)
 
     conn = _build_scoped_connection(allowed_matters, role)
@@ -146,24 +180,10 @@ def sql_rag_chain(
     finally:
         conn.close()
 
-    # Format rows into readable records for the final LLM synthesis
-    formatted_rows = [dict(zip(columns, row)) for row in rows[:50]]
+    if run_tree:
+        run_tree.metadata.update({
+            "generated_sql": sql_query,
+            "rows_returned": len(rows),
+        })
 
-    answer_prompt = f"""You are CounselBot, an internal legal assistant at Veridian Industries.
-    Answer the user's question clearly and concisely based strictly on the SQL query results below.
-    Monetary values are in ₹ lakh (you may also note the equivalent in ₹ crore where helpful, where 100 lakh = 1 crore).
-    Do not mention SQL views, internal table names, or hidden matters.
-
-    Question: {question}
-    SQL Executed: {sql_query}
-    Query Results ({len(rows)} rows): {formatted_rows}
-
-    Answer:"""
-
-    final_resp = groq_client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=[{"role": "user", "content": answer_prompt}],
-        temperature=0.1,        
-    )
-
-    return (final_resp.choices[0].message.content or "").strip()
+    return _synthesize_sql_answer(question, sql_query, rows, columns)

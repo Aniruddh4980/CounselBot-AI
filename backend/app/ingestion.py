@@ -68,7 +68,9 @@ points = []
 
 for entry in manifest:
     file_path = DATA_DIR / entry["path"]
-    print(f'Parsing {entry['doc_id']}: {entry['source_document']}...')
+    print(f"Parsing {entry['doc_id']}: "
+          f"{entry['source_document']}..."
+    )
 
     doc = converter.convert(source=str(file_path)).document
 
@@ -80,7 +82,7 @@ for entry in manifest:
         headings = getattr(chunk.meta, "headings", None) or []
         section_title = " > ".join(headings) if headings else "General"
 
-        point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f'{entry['doc_id']}_{idx}'))
+        point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{entry['doc_id']}_{idx}"))
 
         points.append(
             models.PointStruct(
